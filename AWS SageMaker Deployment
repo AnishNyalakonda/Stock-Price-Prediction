@@ -1,0 +1,179 @@
+import boto3
+import sagemaker
+from sagemaker import get_execution_role
+from sagemaker.sklearn.estimator import SKLearn
+from sagemaker.sklearn.model import SKLearnModel
+import pandas as pd
+import numpy as np
+
+# AWS and SageMaker setup
+session = sagemaker.Session()
+bucket = session.default_bucket()
+role = get_execution_role()
+
+def upload_data_to_s3(ticker='AAPL'):
+    """
+    Upload training data to S3 bucket
+    """
+    print("Uploading data to S3...")
+    
+    # Load local data
+    X = pd.read_csv(f'{ticker}_features.csv', index_col=0)
+    y = pd.read_csv(f'{ticker}_target.csv', index_col=0)
+    
+    # Combine for upload
+    train_data = pd.concat([y, X], axis=1)
+    train_data.to_csv('train.csv', index=False, header=False)
+    
+    # Upload to S3
+    prefix = 'stock-forecasting'
+    train_input = session.upload_data(
+        path='train.csv',
+        bucket=bucket,
+        key_prefix=f'{prefix}/train'
+    )
+    
+    print(f"Training data uploaded to: {train_input}")
+    return train_input
+
+def create_training_script():
+    """
+    Create the training script for SageMaker
+    """
+    script_content = """
+import argparse
+import os
+import pandas as pd
+import numpy as np
+from sklearn.ensemble import RandomForestRegressor
+from sklearn.preprocessing import StandardScaler
+import joblib
+
+if __name__ == '__main__':
+    parser = argparse.ArgumentParser()
+    
+    # Hyperparameters
+    parser.add_argument('--n-estimators', type=int, default=200)
+    parser.add_argument('--max-depth', type=int, default=20)
+    parser.add_argument('--min-samples-split', type=int, default=2)
+    
+    # SageMaker specific
+    parser.add_argument('--model-dir', type=str, default=os.environ.get('SM_MODEL_DIR'))
+    parser.add_argument('--train', type=str, default=os.environ.get('SM_CHANNEL_TRAIN'))
+    
+    args = parser.parse_args()
+    
+    # Load data
+    train_data = pd.read_csv(os.path.join(args.train, 'train.csv'), header=None)
+    
+    y_train = train_data.iloc[:, 0]
+    X_train = train_data.iloc[:, 1:]
+    
+    # Scale features
+    scaler = StandardScaler()
+    X_train_scaled = scaler.fit_transform(X_train)
+    
+    # Train model
+    model = RandomForestRegressor(
+        n_estimators=args.n_estimators,
+        max_depth=args.max_depth,
+        min_samples_split=args.min_samples_split,
+        random_state=42,
+        n_jobs=-1
+    )
+    
+    model.fit(X_train_scaled, y_train)
+    
+    # Save model and scaler
+    joblib.dump(model, os.path.join(args.model_dir, 'model.pkl'))
+    joblib.dump(scaler, os.path.join(args.model_dir, 'scaler.pkl'))
+"""
+    
+    with open('train_sagemaker.py', 'w') as f:
+        f.write(script_content)
+    
+    print("Training script created: train_sagemaker.py")
+
+def train_on_sagemaker(train_input):
+    """
+    Train model using SageMaker
+    """
+    print("Starting SageMaker training job...")
+    
+    sklearn_estimator = SKLearn(
+        entry_point='train_sagemaker.py',
+        role=role,
+        instance_type='ml.m5.xlarge',
+        framework_version='1.0-1',
+        py_version='py3',
+        hyperparameters={
+            'n-estimators': 200,
+            'max-depth': 20,
+            'min-samples-split': 2
+        }
+    )
+    
+    sklearn_estimator.fit({'train': train_input})
+    
+    print("Training complete!")
+    return sklearn_estimator
+
+def deploy_model(estimator):
+    """
+    Deploy trained model to endpoint
+    """
+    print("Deploying model to endpoint...")
+    
+    predictor = estimator.deploy(
+        initial_instance_count=1,
+        instance_type='ml.t2.medium'
+    )
+    
+    print(f"Model deployed to endpoint: {predictor.endpoint_name}")
+    return predictor
+
+def test_endpoint(predictor, ticker='AAPL'):
+    """
+    Test the deployed endpoint with sample data
+    """
+    print("\nTesting endpoint...")
+    
+    # Load some test data
+    X_test = pd.read_csv(f'{ticker}_features.csv', index_col=0)
+    
+    # Get a sample for testing
+    test_sample = X_test.iloc[:5].values
+    
+    predictions = predictor.predict(test_sample)
+    
+    print("Sample predictions:")
+    for i, pred in enumerate(predictions):
+        print(f"  Sample {i+1}: ${pred:.2f}")
+    
+    return predictions
+
+def main():
+    ticker = 'AAPL'
+    
+    # Step 1: Upload data
+    train_input = upload_data_to_s3(ticker)
+    
+    # Step 2: Create training script
+    create_training_script()
+    
+    # Step 3: Train on SageMaker
+    estimator = train_on_sagemaker(train_input)
+    
+    # Step 4: Deploy model
+    predictor = deploy_model(estimator)
+    
+    # Step 5: Test endpoint
+    test_endpoint(predictor, ticker)
+    
+    print("\n=== Deployment Summary ===")
+    print(f"S3 Bucket: {bucket}")
+    print(f"Endpoint Name: {predictor.endpoint_name}")
+    print("Model is ready for predictions!")
+
+if __name__ == "__main__":
+    main()
